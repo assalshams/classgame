@@ -1,0 +1,1168 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>پشه سر کلاس</title>
+<style>
+body {
+margin: 0;
+min-height: 100vh;
+background: #0b0d12;
+display: flex;
+align-items: center;
+justify-content: center;
+overflow: hidden;
+}
+canvas {
+width: min(96vw, calc(96vh * 760 / 640));
+border-radius: 14px;
+background: #151821;
+box-shadow: 0 0 60px rgba(255, 60, 60, 0.08);
+}
+</style>
+</head>
+<body>
+<canvas id="game" width="760" height="640"></canvas>
+
+<script>
+"use strict";
+// =====================================================================
+// پشه سر کلاس
+// یه بازی اکشن تک‌نفره با HTML5 Canvas و جاوااسکریپت خالص (بدون کتابخونه)
+// =====================================================================
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = 760, H = 640;
+const PLAY_BOTTOM = 548; // پایین محدوده بازی (زیرش نوار وضعیت است)
+
+// برای مرورگرهای قدیمی که roundRect ندارن
+if (!CanvasRenderingContext2D.prototype.roundRect) {
+CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h) { this.rect(x, y, w, h); };
+}
+
+// ===================== مرحله‌ها =====================
+// target: خون لازم (میلی‌لیتر)، time: مدت کلاس (ثانیه)، chalk: فاصله پرتاب گچ استاد
+// wakeRate: سرعت بیدار شدن دانشجو موقع خون خوردن، restless: تعداد دانشجوهای بدخواب
+const LEVELS = [
+{ name: "کلاس ساعت ۸ صبح", sub: "همه خوابن... فرصت طلاییه!", target: 50, time: 90, chalk: 3.4, wakeRate: 0.35, restless: 0, janitor: false },
+{ name: "کلاس بعد از ناهار", sub: "بعضی‌ها بدخوابن و یهو بیدار می‌شن", target: 70, time: 85, chalk: 2.5, wakeRate: 0.45, restless: 3, janitor: false },
+{ name: "جلسه قبل از میان‌ترم", sub: "همه عصبی‌ان و استاد هم نشونه‌گیرتر شده", target: 90, time: 85, chalk: 1.8, wakeRate: 0.6, restless: 5, janitor: false },
+{ name: "کلاس عصر: سرایدار اومده!", sub: "از ابر اسپری حشره‌کش دوری کن", target: 80, time: 95, chalk: 2.8, wakeRate: 0.45, restless: 2, janitor: true },
+];
+
+const DRINK_RATE = 10; // میلی‌لیتر در ثانیه
+const ENTRY = { x: 40, y: 505 }; // نقطه ورود پشه (کنار در)
+const WIN = { y: 150, h: 110 }; // پنجره روی دیوار سمت راست
+const RECORD_KEY = "mosquito-class-record";
+
+// ===================== رنگ‌ها =====================
+const SHIRTS = ["#d85a30", "#378add", "#1d9e75", "#d4537e", "#7f77dd", "#ef9f27", "#639922", "#e24b4a"];
+const SKINS = ["#f1c9a5", "#e0b48a", "#c99a6e", "#f5d5b8"];
+const HAIRS = ["#2b1d14", "#5a3a20", "#1a1a1a", "#8a5a30", "#a0522d"];
+const CLIPS = ["#ff7cc0", "#fac775", "#85b7eb", "#afa9ec"];
+const GIRL_STYLES = ["long", "ponytail", "bun"];
+
+// ===================== وضعیت بازی =====================
+let state = "title"; // title | intro | play | paused | dead | levelDone | gameOver | win
+let stateT = 0; // زمان گذشته در وضعیت فعلی
+let levelIndex = 0, L = LEVELS[0];
+let lives = 3, score = 0, levelStartScore = 0, levelBonus = 0;
+let timeLeft = 0, time = 0, shake = 0;
+let record = loadRecord(), newRecord = false;
+let students = [], slaps = [], chalks = [], particles = [], floaters = [], clouds = [];
+let mos, prof, janitor;
+let windowOpened = false, windowHintCd = 0;
+const keys = {};
+
+// ===================== ابزارها =====================
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const faDigits = s => String(s).replace(/\d/g, d => "۰۱۲۳۴۵۶۷۸۹"[d]);
+const fa = n => faDigits(Math.round(n));
+const isDown = (...names) => names.some(n => keys[n]);
+
+function lerpAngle(a, b, k) {
+const d = Math.atan2(Math.sin(b - a), Math.cos(b - a));
+return a + d * k;
+}
+function formatTime(sec) {
+const s = Math.max(0, Math.ceil(sec));
+return faDigits(`${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`);
+}
+function loadRecord() {
+try { return Number(localStorage.getItem(RECORD_KEY)) || 0; } catch (e) { return 0; }
+}
+function saveRecord() {
+if (score > record) {
+record = Math.round(score);
+newRecord = true;
+try { localStorage.setItem(RECORD_KEY, record); } catch (e) {}
+}
+}
+
+// ===================== صدا (Web Audio، بدون فایل صوتی) =====================
+let audio = null, buzz = null, muted = false;
+
+function initAudio() {
+if (audio) return;
+try {
+audio = new (window.AudioContext || window.webkitAudioContext)();
+// صدای وزوز پشه: موج دندانه‌اره‌ای از یه فیلتر میان‌گذر
+const osc = audio.createOscillator();
+osc.type = "sawtooth";
+const filter = audio.createBiquadFilter();
+filter.type = "bandpass";
+filter.frequency.value = 900;
+filter.Q.value = 2;
+const gain = audio.createGain();
+gain.gain.value = 0;
+osc.connect(filter); filter.connect(gain); gain.connect(audio.destination);
+osc.start();
+buzz = { osc, gain };
+} catch (e) { audio = null; }
+}
+
+function tone(freq, dur, type = "sine", vol = 0.12, slide = 0) {
+if (!audio || muted) return;
+const o = audio.createOscillator(), g = audio.createGain(), now = audio.currentTime;
+o.type = type;
+o.frequency.setValueAtTime(freq, now);
+if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), now + dur);
+g.gain.setValueAtTime(vol, now);
+g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+o.connect(g); g.connect(audio.destination);
+o.start(); o.stop(now + dur);
+}
+
+function noise(dur, vol = 0.4, freq = 1200) {
+if (!audio || muted) return;
+const len = Math.floor(audio.sampleRate * dur);
+const buf = audio.createBuffer(1, len, audio.sampleRate);
+const data = buf.getChannelData(0);
+for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2);
+const src = audio.createBufferSource();
+src.buffer = buf;
+const f = audio.createBiquadFilter();
+f.type = "lowpass"; f.frequency.value = freq;
+const g = audio.createGain(); g.gain.value = vol;
+src.connect(f); f.connect(g); g.connect(audio.destination);
+src.start();
+}
+
+function updateBuzz() {
+if (!buzz) return;
+const now = audio.currentTime;
+const flying = state === "play" && !muted;
+const speed = Math.hypot(mos.vx, mos.vy);
+const heavy = mos.blood / (L.target * 1.3);
+const vol = flying ? (mos.drinking ? 0.012 : 0.03) : 0;
+buzz.gain.gain.setTargetAtTime(vol, now, 0.05);
+// هرچی پشه سنگین‌تر، صداش بم‌تر
+buzz.osc.frequency.setTargetAtTime(340 + speed * 0.7 - heavy * 90 + Math.sin(time * 30) * 8, now, 0.03);
+}
+
+// ===================== ساخت مرحله =====================
+function buildStudents() {
+students = [];
+for (let row = 0; row < 3; row++) {
+for (let col = 0; col < 4; col++) {
+const girl = (row + col) % 2 === 0;
+students.push({
+x: 130 + col * 167, y: 225 + row * 112,
+girl, style: girl ? pick(GIRL_STYLES) : "short",
+skin: pick(SKINS), shirt: pick(SHIRTS), hair: pick(HAIRS), clip: pick(CLIPS),
+sleep: true, wakeT: 0, alert: 0, slapCd: 0, bitten: 0,
+restless: false, restT: 3 + Math.random() * 6,
+});
+}
+}
+// چند نفر تصادفی بدخواب می‌شن
+const shuffled = [...students].sort(() => Math.random() - 0.5);
+for (let i = 0; i < L.restless; i++) shuffled[i].restless = true;
+}
+
+function startLevel(i) {
+levelIndex = i;
+L = LEVELS[i];
+buildStudents();
+slaps = []; chalks = []; particles = []; floaters = []; clouds = [];
+mos = { x: ENTRY.x, y: ENTRY.y, vx: 0, vy: 0, ang: Math.PI / 2, blood: 0, stun: 0,
+invuln: 1.5, poison: 0, drinking: null, cause: null };
+prof = { x: 380, phase: 0, arm: Math.PI / 2, lift: 0, hasChalk: true };
+janitor = L.janitor ? { x: 60, y: 520, wp: 0, sprayT: 0, emitT: 0, aim: 0, spraying: false } : null;
+timeLeft = L.time;
+levelStartScore = score;
+windowOpened = false;
+state = "intro";
+stateT = 0;
+}
+
+function startGame() {
+lives = 3; score = 0; newRecord = false;
+startLevel(0);
+}
+
+function showTitle() {
+startLevel(0);
+state = "title";
+newRecord = false;
+}
+
+// ===================== اتفاق‌ها =====================
+function burst(x, y, color, n, speed = 220) {
+for (let i = 0; i < n; i++) {
+const a = Math.random() * Math.PI * 2, s = 40 + Math.random() * speed;
+const life = 0.4 + Math.random() * 0.5;
+particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life, max: life,
+r: 1.5 + Math.random() * 3, color });
+}
+}
+
+function floater(x, y, str, color = "#fff6a0") {
+floaters.push({ x, y, str, color, life: 1.1 });
+}
+
+function wake(s, duration) {
+s.sleep = false;
+s.wakeT = duration;
+s.alert = 0;
+}
+
+function startSlap(s) {
+slaps.push({ student: s, x: mos.x, y: mos.y, t: 0, resolved: false });
+s.slapCd = 1.8;
+tone(260, 0.3, "sine", 0.04, 240);
+}
+
+function die(cause) {
+if (state !== "play") return;
+state = "dead";
+stateT = 0;
+mos.cause = cause;
+mos.drinking = null;
+lives--;
+if (cause === "slap") { burst(mos.x, mos.y, "#ff4a4a", 30); shake = 12; }
+if (cause === "poison") { burst(mos.x, mos.y, "#7fdc7f", 20, 120); shake = 4; }
+tone(520, 0.7, "sawtooth", 0.07, -440);
+}
+
+function afterDeath() {
+if (lives <= 0) {
+state = "gameOver"; stateT = 0;
+saveRecord();
+} else if (mos.cause === "time") {
+score = levelStartScore;
+startLevel(levelIndex);
+} else {
+Object.assign(mos, { x: ENTRY.x, y: ENTRY.y, vx: 0, vy: 0, stun: 0, poison: 0, invuln: 2, cause: null });
+state = "play"; stateT = 0;
+}
+}
+
+function levelComplete() {
+state = "levelDone"; stateT = 0;
+levelBonus = Math.round(timeLeft * 10 + (mos.blood - L.target) * 10 + (levelIndex + 1) * 200);
+score += levelBonus;
+[523, 659, 784, 1046].forEach((f, i) => setTimeout(() => tone(f, 0.25, "triangle", 0.08), i * 110));
+}
+
+// ===================== به‌روزرسانی پشه =====================
+function drinkPoint(s) { return { x: s.x + 8, y: s.y - 22 }; }
+
+function updateMosquito(dt) {
+const cap = L.target * 1.3;
+const heavy = Math.min(1, mos.blood / cap);
+mos.invuln = Math.max(0, mos.invuln - dt);
+mos.poison = Math.max(0, mos.poison - dt * 0.35);
+windowHintCd -= dt;
+
+// ورودی کیبورد
+let ax = 0, ay = 0;
+if (mos.stun > 0) {
+mos.stun -= dt;
+mos.ang += dt * 14; // گیج شدن: دور خودش می‌چرخه
+} else {
+if (isDown("arrowleft", "a")) ax -= 1;
+if (isDown("arrowright", "d")) ax += 1;
+if (isDown("arrowup", "w")) ay -= 1;
+if (isDown("arrowdown", "s")) ay += 1;
+}
+const len = Math.hypot(ax, ay) || 1;
+ax /= len; ay /= len;
+
+// فیزیک: شتاب، اصطکاک هوا و سقف سرعت (هرچی سنگین‌تر، کندتر)
+const wantsDrink = keys[" "] && mos.stun <= 0;
+const maxSpeed = 270 * (1 - 0.45 * heavy) * (wantsDrink ? 0.35 : 1);
+mos.vx += ax * 1500 * dt;
+mos.vy += ay * 1500 * dt;
+const damp = Math.pow(ax || ay ? 0.2 : 0.01, dt);
+mos.vx *= damp; mos.vy *= damp;
+const speed = Math.hypot(mos.vx, mos.vy);
+if (speed > maxSpeed) { mos.vx *= maxSpeed / speed; mos.vy *= maxSpeed / speed; }
+mos.x += mos.vx * dt;
+mos.y += mos.vy * dt;
+
+// محدوده کلاس و پنجره
+const atWindow = mos.y > WIN.y + 8 && mos.y < WIN.y + WIN.h - 8;
+const full = mos.blood >= L.target;
+mos.x = clamp(mos.x, 14, atWindow && full ? W + 30 : W - 14);
+mos.y = clamp(mos.y, 22, PLAY_BOTTOM - 12);
+if (mos.x > W - 4) { levelComplete(); return; }
+if (atWindow && !full && mos.x > W - 30 && windowHintCd <= 0) {
+floater(W - 110, mos.y - 20, "هنوز سیر نشدی!", "#f09595");
+windowHintCd = 1.5;
+}
+if (full && !windowOpened) {
+windowOpened = true;
+floater(W - 130, WIN.y - 20, "پنجره باز شد!", "#9fe1cb");
+tone(660, 0.2, "triangle", 0.08); setTimeout(() => tone(990, 0.3, "triangle", 0.08), 120);
+}
+
+// جهت بدن پشه به سمت حرکت
+if (mos.stun <= 0 && speed > 25) {
+mos.ang = lerpAngle(mos.ang, Math.atan2(mos.vy, mos.vx) + Math.PI / 2, Math.min(1, 10 * dt));
+}
+
+// خون خوردن
+mos.drinking = null;
+if (wantsDrink) {
+for (const s of students) {
+if (s.sleep && dist(mos, drinkPoint(s)) < 26) { mos.drinking = s; break; }
+}
+}
+if (mos.drinking) {
+const s = mos.drinking, p = drinkPoint(s);
+mos.x += (p.x - mos.x) * 5 * dt;
+mos.y += (p.y - mos.y) * 5 * dt;
+const before = mos.blood;
+mos.blood = Math.min(cap, mos.blood + DRINK_RATE * dt);
+score += (mos.blood - before) * 5;
+s.alert += L.wakeRate * dt;
+s.bitten = 1;
+if (Math.random() < dt * 14) {
+particles.push({ x: mos.x, y: mos.y + 6, vx: (Math.random() - 0.5) * 40, vy: -30 - Math.random() * 40,
+life: 0.6, max: 0.6, r: 2, color: "#ff4a4a" });
+}
+if (Math.random() < dt * 3) tone(900 + Math.random() * 200, 0.05, "sine", 0.02);
+// دانشجو بیدار شد: سریع فرار کن!
+if (s.alert >= 1) {
+wake(s, 4);
+startSlap(s);
+floater(s.x, s.y - 55, "بیدار شد!", "#fac775");
+}
+}
+}
+
+// ===================== به‌روزرسانی دانشجوها و ضربه‌ها =====================
+function updateStudents(dt, active) {
+for (const s of students) {
+s.bitten = Math.max(0, s.bitten - dt * 0.12);
+s.slapCd -= dt;
+if (s !== mos.drinking) s.alert = Math.max(0, s.alert - dt * 0.06);
+
+if (s.sleep) {
+if (active && s.restless) {
+s.restT -= dt;
+if (s.restT <= 0) { wake(s, 3 + Math.random() * 2); s.restT = 5 + Math.random() * 6; }
+}
+} else {
+s.wakeT -= dt;
+if (s.wakeT <= 0) { s.sleep = true; s.alert = 0; }
+// دانشجوی بیدار اگه پشه نزدیکش باشه، می‌زنه
+else if (active && mos.invuln <= 0 && s.slapCd <= 0 &&
+!slaps.some(q => q.student === s) && dist(mos, { x: s.x, y: s.y - 8 }) < 95) {
+startSlap(s);
+}
+}
+}
+}
+
+function updateSlaps(dt) {
+for (const q of slaps) {
+q.t += dt;
+if (!q.resolved && q.t >= 0.62) { // لحظه برخورد دست
+q.resolved = true;
+noise(0.16, 0.5, 1600);
+shake = Math.max(shake, 5);
+const d = dist(mos, q);
+if (state === "play" && mos.invuln <= 0 && d < 26) die("slap");
+else if (state === "play" && d < 75) {
+score += 50;
+floater(mos.x, mos.y - 30, "جاخالی! +۵۰", "#9fe1cb");
+}
+}
+}
+slaps = slaps.filter(q => q.t < 1.4);
+}
+
+// ===================== استاد و گچ =====================
+function updateProf(dt, active) {
+prof.x += (clamp(mos.x * 0.5 + 190, 220, 540) - prof.x) * 0.8 * dt;
+// نشونه‌گیری با پیش‌بینی حرکت پشه
+const aimX = mos.x + mos.vx * 0.25, aimY = mos.y + mos.vy * 0.25;
+const aim = Math.atan2(aimY - 120, aimX - (prof.x + 20));
+const I = L.chalk;
+
+if (!active) {
+prof.arm = lerpAngle(prof.arm, aim + 0.9, 4 * dt);
+prof.lift = 0; prof.phase = 0; prof.hasChalk = true;
+return;
+}
+prof.phase += dt;
+if (prof.phase < I - 0.65) { // حالت عادی
+prof.arm = lerpAngle(prof.arm, aim + 0.9, 4 * dt);
+prof.lift = 0;
+} else if (prof.phase < I - 0.15) { // بردن دست به عقب
+prof.arm = lerpAngle(prof.arm, aim - Math.PI * 0.95, 6 * dt);
+prof.lift = (prof.phase - (I - 0.65)) / 0.5;
+} else if (prof.phase < I) { // پرتاب
+prof.arm = lerpAngle(prof.arm, aim, Math.min(1, 30 * dt));
+prof.lift = Math.max(0, prof.lift - dt * 6);
+if (prof.hasChalk && prof.phase > I - 0.1) {
+prof.hasChalk = false;
+const hx = prof.x + 20 + Math.cos(prof.arm) * 36, hy = 120 + Math.sin(prof.arm) * 36;
+chalks.push({ x: hx, y: hy, vx: Math.cos(aim) * 440, vy: Math.sin(aim) * 440, rot: 0 });
+tone(700, 0.15, "triangle", 0.04, -350);
+}
+} else {
+prof.phase = 0;
+prof.hasChalk = true;
+}
+}
+
+function updateChalks(dt) {
+for (const k of chalks) {
+k.x += k.vx * dt; k.y += k.vy * dt; k.rot += dt * 15;
+if (state === "play" && mos.invuln <= 0 && mos.stun <= 0 && dist(k, mos) < 14) {
+k.hit = true;
+mos.stun = 1.1;
+mos.blood = Math.max(0, mos.blood - 8);
+mos.vx = k.vx * 0.3; mos.vy = k.vy * 0.3;
+burst(mos.x, mos.y, "#f4f1e8", 14, 160);
+floater(mos.x, mos.y - 30, "گیج شدی!", "#f4f1e8");
+tone(200, 0.15, "square", 0.06, -80);
+}
+}
+chalks = chalks.filter(k => !k.hit && k.x > -20 && k.x < W + 20 && k.y > -20 && k.y < H + 20);
+}
+
+// ===================== سرایدار و ابر اسپری =====================
+const JANITOR_PATH = [[60, 520], [213, 290], [547, 290], [700, 400], [547, 510], [213, 400]];
+
+function updateJanitor(dt) {
+const j = janitor;
+const [tx, ty] = JANITOR_PATH[j.wp];
+const d = Math.hypot(tx - j.x, ty - j.y);
+if (d < 6) j.wp = (j.wp + 1) % JANITOR_PATH.length;
+else { j.x += (tx - j.x) / d * 75 * dt; j.y += (ty - j.y) / d * 75 * dt; }
+
+j.aim = lerpAngle(j.aim, Math.atan2(mos.y - j.y, mos.x - j.x), 5 * dt);
+j.sprayT += dt;
+j.spraying = (j.sprayT % 3.2) < 1.6 && dist(j, mos) < 250 && state === "play";
+if (j.spraying) {
+j.emitT -= dt;
+while (j.emitT <= 0) {
+j.emitT += 0.05;
+const a = j.aim + (Math.random() - 0.5) * 0.35, sp = 150 + Math.random() * 60;
+clouds.push({ x: j.x + Math.cos(j.aim) * 30, y: j.y + Math.sin(j.aim) * 30,
+vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, r: 6, life: 2.4, max: 2.4 });
+}
+if (Math.random() < dt * 8) noise(0.08, 0.05, 4000);
+}
+}
+
+function updateClouds(dt) {
+let inCloud = false;
+for (const c of clouds) {
+c.x += c.vx * dt; c.y += c.vy * dt;
+c.vx *= Math.pow(0.2, dt); c.vy *= Math.pow(0.2, dt);
+c.r += 16 * dt;
+c.life -= dt;
+if (dist(c, mos) < c.r * 0.8) inCloud = true;
+}
+clouds = clouds.filter(c => c.life > 0);
+if (inCloud && state === "play" && mos.invuln <= 0) {
+mos.poison += dt * 1.3;
+if (mos.poison >= 1) die("poison");
+}
+}
+
+// ===================== حلقه به‌روزرسانی =====================
+function updateEffects(dt) {
+for (const p of particles) {
+p.x += p.vx * dt; p.y += p.vy * dt;
+p.vx *= Math.pow(0.1, dt); p.vy *= Math.pow(0.1, dt);
+p.life -= dt;
+}
+particles = particles.filter(p => p.life > 0);
+for (const f of floaters) { f.y -= 35 * dt; f.life -= dt; }
+floaters = floaters.filter(f => f.life > 0);
+shake = Math.max(0, shake - 30 * dt);
+}
+
+function update(dt) {
+time += dt;
+stateT += dt;
+if (state === "paused") { updateBuzz(); return; }
+updateEffects(dt);
+
+if (state === "title") {
+// پشه توی صفحه عنوان خودش پرواز می‌کنه
+mos.x = 380 + Math.sin(time * 0.9) * 260;
+mos.y = 320 + Math.sin(time * 1.7) * 140;
+mos.ang = Math.atan2(Math.cos(time * 1.7) * 1.7 * 140, Math.cos(time * 0.9) * 0.9 * 260) + Math.PI / 2;
+mos.blood = 0.3 * L.target * (1 + Math.sin(time * 0.5));
+}
+if (state === "intro" && stateT > 2.6) state = "play";
+if (state === "play") {
+timeLeft -= dt;
+if (timeLeft <= 0) { timeLeft = 0; die("time"); }
+else updateMosquito(dt);
+}
+if (state === "dead") {
+if (mos.cause === "poison") { mos.y += 50 * dt; mos.ang += dt * 6; }
+if (stateT > 1.8) afterDeath();
+}
+
+const active = state === "play";
+updateStudents(dt, active);
+updateSlaps(dt);
+updateProf(dt, active);
+updateChalks(dt);
+if (janitor) updateJanitor(dt);
+updateClouds(dt);
+updateBuzz();
+}
+
+// ===================== توابع پایه رسم =====================
+function glow(color, blur) { ctx.shadowColor = color; ctx.shadowBlur = blur; }
+function noGlow() { ctx.shadowBlur = 0; }
+
+function shade(hex, f) {
+const v = parseInt(hex.slice(1), 16);
+const r = Math.min(255, (v >> 16) * f | 0);
+const g = Math.min(255, ((v >> 8) & 255) * f | 0);
+const b = Math.min(255, (v & 255) * f | 0);
+return `rgb(${r},${g},${b})`;
+}
+
+function ellipse(x, y, rx, ry, color, rot = 0) {
+ctx.fillStyle = color;
+ctx.beginPath();
+ctx.ellipse(x, y, rx, ry, rot, 0, Math.PI * 2);
+ctx.fill();
+}
+
+function capsule(x1, y1, x2, y2, width, color) {
+ctx.strokeStyle = color;
+ctx.lineWidth = width;
+ctx.lineCap = "round";
+ctx.beginPath();
+ctx.moveTo(x1, y1);
+ctx.lineTo(x2, y2);
+ctx.stroke();
+}
+
+function text(str, x, y, size = 16, color = "#e9e2d4", align = "center", bold = false, glowColor = null) {
+ctx.save();
+ctx.direction = "rtl";
+ctx.textAlign = align;
+ctx.font = `${bold ? "bold " : ""}${size}px Vazirmatn, Tahoma, sans-serif`;
+ctx.fillStyle = color;
+if (glowColor) glow(glowColor, 18);
+ctx.fillText(str, x, y);
+ctx.restore();
+}
+
+// ===================== رسم کلاس =====================
+function drawRoom() {
+ctx.fillStyle = "#151821";
+ctx.fillRect(0, 0, W, PLAY_BOTTOM);
+ctx.strokeStyle = "rgba(255,255,255,0.03)";
+ctx.lineWidth = 1;
+for (let i = 0; i < W; i += 40) { ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, PLAY_BOTTOM); ctx.stroke(); }
+
+// تخته
+ctx.fillStyle = "#1f3a2c";
+ctx.beginPath(); ctx.roundRect(170, 14, 420, 70, 8); ctx.fill();
+ctx.strokeStyle = "#6b4a2b"; ctx.lineWidth = 5; ctx.stroke();
+ctx.fillStyle = "rgba(255,255,255,0.55)";
+ctx.font = "18px serif"; ctx.textAlign = "center";
+ctx.fillText("∫ f(x) dx = lim Σ f(xᵢ)Δx", 380, 56);
+
+// ساعت دیواری: عقربه زمان باقی‌مونده کلاس رو نشون می‌ده
+const cx = 680, cy = 48;
+ellipse(cx, cy, 27, 27, "#6b4a2b");
+ellipse(cx, cy, 23, 23, "#f4f1e8");
+const frac = state === "title" ? (time * 0.05) % 1 : 1 - timeLeft / L.time;
+ctx.fillStyle = "rgba(226,75,74,0.25)";
+ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, 21, -Math.PI / 2, -Math.PI / 2 + frac * Math.PI * 2); ctx.fill();
+capsule(cx, cy, cx + Math.cos(-Math.PI / 2 + frac * Math.PI * 2) * 17, cy + Math.sin(-Math.PI / 2 + frac * Math.PI * 2) * 17, 2.5, "#2c2c2a");
+ellipse(cx, cy, 3, 3, "#2c2c2a");
+
+// در ورودی سمت چپ
+ctx.fillStyle = "#6b4a2b"; ctx.fillRect(0, 468, 12, 78);
+ellipse(9, 508, 2.5, 2.5, "#fac775");
+
+// پنجره سمت راست
+const open = mos && mos.blood >= L.target && state !== "title";
+ctx.fillStyle = "#6b4a2b"; ctx.fillRect(W - 18, WIN.y - 6, 18, WIN.h + 12);
+if (open) {
+const pulse = 0.5 + Math.sin(time * 6) * 0.5;
+glow("#5dcaa5", 20 + pulse * 20);
+ctx.fillStyle = "#9fe1cb";
+ctx.fillRect(W - 14, WIN.y, 14, WIN.h);
+noGlow();
+// فلش راهنما
+ctx.fillStyle = `rgba(93,202,165,${0.5 + pulse * 0.5})`;
+const ax = W - 50 + pulse * 8, ay = WIN.y + WIN.h / 2;
+ctx.beginPath(); ctx.moveTo(ax, ay - 12); ctx.lineTo(ax + 16, ay); ctx.lineTo(ax, ay + 12); ctx.fill();
+} else {
+ctx.fillStyle = "rgba(159,211,240,0.25)";
+ctx.fillRect(W - 14, WIN.y, 14, WIN.h);
+ctx.fillStyle = "#6b4a2b"; ctx.fillRect(W - 14, WIN.y + WIN.h / 2 - 2, 14, 4);
+}
+}
+
+// ===================== رسم دانشجو =====================
+function drawHair(s, hx, hy) {
+if (s.style === "short") {
+ctx.fillStyle = s.hair;
+ctx.beginPath(); ctx.ellipse(hx, hy - 7, 16, 11, 0, Math.PI, 0); ctx.fill();
+ctx.fillRect(hx - 16, hy - 8, 32, 4);
+return;
+}
+if (s.style === "long") ellipse(hx, hy + 8, 21, 26, s.hair);
+if (s.style === "ponytail") {
+const swing = Math.sin(time * 2 + s.x) * 0.25;
+ellipse(hx + 14, hy - 6, 6, 16, s.hair, 0.6 + swing);
+ellipse(hx + 9, hy - 12, 4, 4, s.clip);
+}
+if (s.style === "bun") {
+ellipse(hx, hy - 20, 9, 8, s.hair);
+ellipse(hx - 3, hy - 22, 3, 2, shade(s.hair, 1.4));
+}
+ellipse(hx, hy + 2, 14, 16, s.skin);
+ctx.fillStyle = s.hair;
+ctx.beginPath(); ctx.ellipse(hx, hy - 9, 15, 9, 0, Math.PI, 0); ctx.fill();
+ellipse(hx - 4, hy - 8, 12, 6, s.hair, -0.3);
+ctx.strokeStyle = shade(s.hair, 1.6); ctx.lineWidth = 1.5;
+ctx.beginPath(); ctx.arc(hx, hy - 6, 12, 3.6, 4.4); ctx.stroke();
+}
+
+function drawStudent(s) {
+const nod = s.sleep ? Math.sin(time * 2 + s.x) * 2 : 0;
+const hx = s.x, hy = s.y - 8 + nod;
+
+// میز و برگه
+ctx.fillStyle = "#3a4458";
+ctx.beginPath(); ctx.roundRect(s.x - 58, s.y + 18, 116, 38, 6); ctx.fill();
+ctx.save(); ctx.translate(s.x - 26, s.y + 36); ctx.rotate(-0.1);
+ctx.fillStyle = "#e9e2d4"; ctx.fillRect(-14, -10, 28, 20); ctx.restore();
+
+// بدن
+ellipse(s.x, s.y + 12, 33, 20, shade(s.shirt, 0.75));
+ellipse(s.x, s.y + 10, 31, 18, s.shirt);
+
+// سر و مو
+if (s.style === "short") ellipse(hx, hy + 1, 15, 17, s.skin);
+drawHair(s, hx, hy);
+
+// چشم و دهان
+ctx.strokeStyle = "#2c2c2a"; ctx.lineWidth = 1.5;
+if (s.sleep) {
+ctx.beginPath(); ctx.arc(hx - 5, hy + 1, 3, 0.2, 2.9); ctx.stroke();
+ctx.beginPath(); ctx.arc(hx + 5, hy + 1, 3, 0.2, 2.9); ctx.stroke();
+ctx.beginPath(); ctx.ellipse(hx, hy + 9, 2.5, 2, 0, 0, Math.PI * 2); ctx.stroke();
+} else {
+ellipse(hx - 5, hy, 3.5, 3.5, "#fff"); ellipse(hx + 5, hy, 3.5, 3.5, "#fff");
+// مردمک‌ها پشه رو دنبال می‌کنن
+const a = Math.atan2(mos.y - hy, mos.x - hx);
+ellipse(hx - 5 + Math.cos(a) * 1.5, hy + Math.sin(a) * 1.5, 1.8, 1.8, "#2c2c2a");
+ellipse(hx + 5 + Math.cos(a) * 1.5, hy + Math.sin(a) * 1.5, 1.8, 1.8, "#2c2c2a");
+ctx.beginPath();
+ctx.moveTo(hx - 9, hy - 6); ctx.lineTo(hx - 2, hy - 4);
+ctx.moveTo(hx + 9, hy - 6); ctx.lineTo(hx + 2, hy - 4);
+ctx.moveTo(hx - 4, hy + 10); ctx.lineTo(hx + 4, hy + 9);
+ctx.stroke();
+}
+
+// جای نیش
+if (s.bitten > 0) {
+glow("#ff3b3b", 12);
+ellipse(hx + 9, hy - 10, 4.5, 4.5, `rgba(255,90,90,${Math.min(1, s.bitten)})`);
+noGlow();
+}
+
+// Zzz
+if (s.sleep) {
+const rise = (time * 20 + s.x) % 30;
+ctx.fillStyle = `rgba(190,180,255,${0.4 + Math.sin(time * 2 + s.y) * 0.3})`;
+ctx.textAlign = "left";
+ctx.font = "bold 14px sans-serif"; ctx.fillText("z", hx + 20, hy - 22 - rise * 0.5);
+ctx.font = "bold 10px sans-serif"; ctx.fillText("z", hx + 28, hy - 32 - rise * 0.5);
+}
+
+// نوار «دارم بیدار می‌شم» بالای سر
+if (s.sleep && s.alert > 0.03) {
+ctx.fillStyle = "rgba(0,0,0,0.5)";
+ctx.beginPath(); ctx.roundRect(hx - 20, hy - 42, 40, 6, 3); ctx.fill();
+const col = s.alert > 0.7 ? "#e24b4a" : s.alert > 0.4 ? "#ef9f27" : "#fac775";
+glow(col, 8);
+ctx.fillStyle = col;
+ctx.beginPath(); ctx.roundRect(hx - 20, hy - 42, 40 * Math.min(1, s.alert), 6, 3); ctx.fill();
+noGlow();
+}
+}
+
+// راهنمای خون خوردن: دایره چشمک‌زن روی سر نزدیک‌ترین دانشجوی خواب
+function drawDrinkHint() {
+if (state !== "play" || mos.drinking || mos.stun > 0) return;
+let best = null, bd = 60;
+for (const s of students) {
+if (!s.sleep) continue;
+const d = dist(mos, drinkPoint(s));
+if (d < bd) { bd = d; best = s; }
+}
+if (!best) return;
+const p = drinkPoint(best);
+const pulse = 0.5 + Math.sin(time * 8) * 0.5;
+ctx.strokeStyle = `rgba(255,120,120,${0.4 + pulse * 0.5})`;
+ctx.lineWidth = 2;
+ctx.setLineDash([4, 4]);
+ctx.beginPath(); ctx.arc(p.x, p.y, 14 + pulse * 4, 0, Math.PI * 2); ctx.stroke();
+ctx.setLineDash([]);
+ctx.fillStyle = "#ffb0b0";
+ctx.font = "bold 11px sans-serif"; ctx.textAlign = "center";
+ctx.fillText("SPACE", p.x, p.y - 24);
+}
+
+// ===================== رسم دست =====================
+function drawHand(cx, cy, angle, scale, skin) {
+ctx.save();
+ctx.translate(cx, cy);
+ctx.rotate(angle);
+ctx.scale(scale, scale);
+const dark = shade(skin, 0.8);
+const lengths = [14, 17, 16, 12];
+for (let i = 0; i < 4; i++) {
+const fx = -9 + i * 6, tipX = fx + (i - 1.5) * 1.5;
+capsule(fx, -8, tipX, -8 - lengths[i], 6.5, dark);
+capsule(fx, -8, tipX, -8 - lengths[i], 5, skin);
+}
+capsule(10, 2, 20, -8, 7.5, dark);
+capsule(10, 2, 20, -8, 6, skin);
+ellipse(0, 0, 13.5, 12.5, dark);
+ellipse(0, 0, 12.5, 11.5, skin);
+ctx.restore();
+}
+
+function drawSlap(q) {
+const s = q.student;
+const sx = s.x + 26, sy = s.y + 6;
+let lift, reach;
+if (q.t < 0.5) { lift = q.t / 0.5; reach = q.t / 0.5; }
+else if (q.t < 0.62) { lift = 1 - (q.t - 0.5) / 0.12; reach = 1; }
+else if (q.t < 1) { lift = 0; reach = 1; }
+else { const k = (q.t - 1) / 0.4; lift = k * 0.4; reach = 1 - k; }
+if (reach <= 0.02) return;
+
+const tx = sx + (q.x - sx) * reach, ty = sy + (q.y - sy) * reach;
+const handY = ty - lift * 45;
+const scale = 1 + lift * 0.5;
+
+// سایه دست: هرچی دست پایین‌تر میاد، تیره‌تر و کوچیک‌تر می‌شه (هشدار به بازیکن)
+ellipse(q.x, q.y + 4, 15 + lift * 6, 13 + lift * 5, `rgba(0,0,0,${0.2 + reach * 0.25})`);
+
+const midX = (sx + tx) / 2, midY = (sy + handY) / 2 + 6;
+capsule(sx, sy, midX, midY, 13, s.shirt);
+capsule(midX, midY, tx, handY, 10, s.skin);
+const angle = Math.atan2(handY - sy, tx - sx) + Math.PI / 2;
+drawHand(tx, handY, angle, scale * (q.t >= 0.62 && q.t < 0.7 ? 1.08 : 1), s.skin);
+
+if (q.t >= 0.62 && q.t < 0.85) {
+const k = (q.t - 0.62) / 0.23;
+ctx.strokeStyle = `rgba(255,255,255,${0.8 - k * 0.8})`;
+ctx.lineWidth = 2.5;
+for (let i = 0; i < 6; i++) {
+const a = i / 6 * Math.PI * 2 + 0.3, r1 = 26 + k * 10, r2 = 34 + k * 16;
+ctx.beginPath();
+ctx.moveTo(tx + Math.cos(a) * r1, ty + Math.sin(a) * r1);
+ctx.lineTo(tx + Math.cos(a) * r2, ty + Math.sin(a) * r2);
+ctx.stroke();
+}
+}
+}
+
+// ===================== رسم استاد =====================
+function drawProf() {
+const px = prof.x, py = 118;
+ellipse(px, py + 6, 30, 17, "#2a2550");
+ellipse(px, py + 4, 28, 15, "#3c3489");
+
+const sx = px + 20, sy = py + 2, len = 32 + prof.lift * 6;
+const hx = sx + Math.cos(prof.arm) * len, hy = sy + Math.sin(prof.arm) * len;
+capsule(sx, sy, hx, hy, 11, "#3c3489");
+capsule((sx + hx) / 2, (sy + hy) / 2, hx, hy, 8, "#e0b48a");
+if (prof.hasChalk) {
+glow("#ffffff", 8);
+ctx.save(); ctx.translate(hx, hy); ctx.rotate(prof.arm);
+ctx.fillStyle = "#f4f1e8"; ctx.fillRect(-2, -3, 12, 6);
+ctx.restore(); noGlow();
+}
+ellipse(hx, hy, 6 + prof.lift * 2, 6 + prof.lift * 2, "#e0b48a");
+
+ellipse(px, py - 6, 14, 14, "#e0b48a");
+ctx.fillStyle = "#b4b2a9";
+ctx.beginPath(); ctx.ellipse(px, py - 12, 14, 8, 0, Math.PI, 0); ctx.fill();
+ctx.strokeStyle = "#2c2c2a"; ctx.lineWidth = 1.5;
+ctx.beginPath(); ctx.arc(px - 5, py - 5, 3.5, 0, Math.PI * 2); ctx.stroke();
+ctx.beginPath(); ctx.arc(px + 5, py - 5, 3.5, 0, Math.PI * 2); ctx.stroke();
+ctx.beginPath(); ctx.moveTo(px - 1.5, py - 5); ctx.lineTo(px + 1.5, py - 5); ctx.stroke();
+ctx.beginPath();
+if (prof.lift > 0.1) { ctx.moveTo(px - 4, py + 3); ctx.lineTo(px + 4, py + 3); }
+else ctx.arc(px, py + 1, 3, 0.3, 2.8);
+ctx.stroke();
+}
+
+function drawChalks() {
+for (const k of chalks) {
+ctx.strokeStyle = "rgba(255,255,255,0.25)"; ctx.lineWidth = 3;
+ctx.beginPath(); ctx.moveTo(k.x, k.y); ctx.lineTo(k.x - k.vx * 0.05, k.y - k.vy * 0.05); ctx.stroke();
+ctx.save(); ctx.translate(k.x, k.y); ctx.rotate(k.rot);
+glow("#ffffff", 12); ctx.fillStyle = "#f4f1e8"; ctx.fillRect(-9, -3, 18, 6);
+ctx.restore(); noGlow();
+}
+}
+
+// ===================== رسم سرایدار و ابر سم =====================
+function drawClouds() {
+for (const c of clouds) {
+const a = Math.max(0, c.life / c.max);
+const g = ctx.createRadialGradient(c.x, c.y, 0, c.x, c.y, c.r);
+g.addColorStop(0, `rgba(140,230,120,${0.35 * a})`);
+g.addColorStop(1, "rgba(140,230,120,0)");
+ctx.fillStyle = g;
+ctx.beginPath(); ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2); ctx.fill();
+}
+}
+
+function drawJanitor() {
+const j = janitor;
+const bob = Math.sin(time * 8) * 1.5;
+ellipse(j.x + 4, j.y + 14, 28, 12, "rgba(0,0,0,0.3)");
+ellipse(j.x, j.y + 6 + bob, 30, 18, "#3d5566");
+ellipse(j.x, j.y + 4 + bob, 28, 16, "#4f6f84");
+// دست و قوطی اسپری
+const hx = j.x + Math.cos(j.aim) * 30, hy = j.y + bob + Math.sin(j.aim) * 30;
+capsule(j.x, j.y + bob, hx, hy, 10, "#4f6f84");
+ctx.save(); ctx.translate(hx, hy); ctx.rotate(j.aim);
+ctx.fillStyle = "#e24b4a"; ctx.fillRect(-4, -7, 16, 14);
+ctx.fillStyle = "#f4f1e8"; ctx.fillRect(12, -3, 5, 6);
+if (j.spraying) { glow("#8ce678", 14); ellipse(19, 0, 3, 3, "#c0f5b0"); noGlow(); }
+ctx.restore();
+ellipse(hx, hy, 6, 6, "#c99a6e");
+// سر با کلاه
+ellipse(j.x, j.y - 6 + bob, 14, 14, "#c99a6e");
+ctx.fillStyle = "#185fa5";
+ctx.beginPath(); ctx.ellipse(j.x, j.y - 11 + bob, 15, 9, 0, Math.PI, 0); ctx.fill();
+ctx.fillRect(j.x - 3, j.y - 13 + bob, 20, 4);
+ellipse(j.x - 5, j.y - 4 + bob, 1.8, 1.8, "#2c2c2a");
+ellipse(j.x + 5, j.y - 4 + bob, 1.8, 1.8, "#2c2c2a");
+// سبیل
+ctx.strokeStyle = "#2c2c2a"; ctx.lineWidth = 2.5;
+ctx.beginPath(); ctx.moveTo(j.x - 6, j.y + 3 + bob); ctx.quadraticCurveTo(j.x, j.y + 1 + bob, j.x + 6, j.y + 3 + bob); ctx.stroke();
+}
+
+// ===================== رسم پشه =====================
+function drawMosquito() {
+const heavy = mos.blood / (L.target * 1.3);
+const size = 1 + heavy * 1.2;
+
+// له شده زیر دست
+if (state === "dead" && mos.cause === "slap") {
+glow("#ff3b3b", 10);
+ellipse(mos.x, mos.y, 12 * size, 9 * size, "#a32d2d");
+for (let i = 0; i < 6; i++) {
+const a = i * 1.1;
+ellipse(mos.x + Math.cos(a) * 12 * size, mos.y + Math.sin(a) * 9 * size, 3, 3, "#a32d2d");
+}
+noGlow();
+ctx.save(); ctx.translate(mos.x, mos.y); ctx.scale(size * 1.3, size * 0.3);
+ellipse(0, 0, 8, 12, "#3a3a3a");
+ctx.restore();
+return;
+}
+if (state === "dead" && mos.cause === "time") return;
+
+ctx.save();
+if (mos.invuln > 0 && state === "play" && Math.floor(time * 12) % 2) ctx.globalAlpha = 0.35;
+if (state === "dead") ctx.globalAlpha = Math.max(0, 1 - stateT / 1.5);
+ctx.translate(mos.x, mos.y);
+
+// سایه پشه روی زمین
+ellipse(6, 14, 6 * size, 3 * size, "rgba(0,0,0,0.3)");
+
+ctx.rotate(mos.ang);
+ctx.scale(size, size);
+
+// هاله سم
+if (mos.poison > 0.05) {
+glow("#7fdc7f", 20);
+ctx.strokeStyle = `rgba(127,220,127,${mos.poison})`;
+ctx.lineWidth = 2;
+ctx.beginPath(); ctx.arc(0, 0, 18, 0, Math.PI * 2); ctx.stroke();
+noGlow();
+}
+
+// بال‌ها
+const flap = Math.abs(Math.sin(time * 70));
+ctx.globalCompositeOperation = "lighter";
+ellipse(-9, -4, 12, 5 * flap + 1, "rgba(180,220,255,0.35)", -0.6);
+ellipse(9, -4, 12, 5 * flap + 1, "rgba(180,220,255,0.35)", 0.6);
+ctx.globalCompositeOperation = "source-over";
+
+// پاها
+ctx.strokeStyle = "#d3d1c7"; ctx.lineWidth = 1;
+for (const side of [-1, 1]) {
+for (let i = 0; i < 3; i++) {
+ctx.beginPath(); ctx.moveTo(0, -2 + i * 3); ctx.lineTo(side * 12, 4 + i * 5); ctx.stroke();
+}
+}
+
+// شکم پر از خون
+glow("#ff3b3b", 8 + heavy * 28);
+const g = ctx.createRadialGradient(0, 6, 1, 0, 6, 9);
+g.addColorStop(0, "#ff6060");
+g.addColorStop(1, "#7a1515");
+ctx.fillStyle = heavy > 0.08 ? g : "#5a5a5a";
+ctx.beginPath(); ctx.ellipse(0, 6, 5 + heavy * 4, 9, 0, 0, Math.PI * 2); ctx.fill();
+noGlow();
+
+// سر و نیش
+ellipse(0, -6, 4, 4, "#888780");
+ctx.strokeStyle = "#888780";
+ctx.beginPath(); ctx.moveTo(0, -9); ctx.lineTo(0, -18); ctx.stroke();
+ctx.restore();
+
+// ستاره‌های گیجی
+if (mos.stun > 0) {
+for (let i = 0; i < 3; i++) {
+const a = time * 6 + i * 2.1;
+glow("#fac775", 8);
+ellipse(mos.x + Math.cos(a) * 16, mos.y - 20 + Math.sin(a) * 5, 2.5, 2.5, "#fac775");
+}
+noGlow();
+}
+}
+
+// ===================== ذرات و متن‌های شناور =====================
+function drawEffects() {
+ctx.globalCompositeOperation = "lighter";
+for (const p of particles) {
+ctx.globalAlpha = Math.max(0, p.life / p.max);
+glow(p.color, 8);
+ellipse(p.x, p.y, p.r, p.r, p.color);
+}
+ctx.globalAlpha = 1; noGlow();
+ctx.globalCompositeOperation = "source-over";
+
+for (const f of floaters) {
+ctx.globalAlpha = Math.min(1, f.life / 0.4);
+text(f.str, f.x, f.y, 16, f.color, "center", true, f.color);
+}
+ctx.globalAlpha = 1;
+}
+
+// ===================== نوار وضعیت پایین صفحه =====================
+function drawHUD() {
+ctx.fillStyle = "#0e1016";
+ctx.fillRect(0, PLAY_BOTTOM, W, H - PLAY_BOTTOM);
+ctx.fillStyle = "rgba(255,255,255,0.06)";
+ctx.fillRect(0, PLAY_BOTTOM, W, 1);
+
+// جان‌ها (سمت چپ)
+for (let i = 0; i < 3; i++) {
+const alive = i < lives;
+if (alive) glow("#ff3b3b", 12);
+ellipse(30 + i * 26, 580, 8, 10, alive ? "#ff4a4a" : "#2a2a30");
+noGlow();
+}
+text("جان", 56, 612, 13, "#9aa6b4");
+
+// نوار خون با خط هدف
+const cap = L.target * 1.3;
+const bx = 130, by = 572, bw = 300, bh = 16;
+ctx.fillStyle = "#2a1218";
+ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 8); ctx.fill();
+const full = mos.blood >= L.target;
+glow(full ? "#5dcaa5" : "#ff3b3b", 14);
+ctx.fillStyle = full ? "#5dcaa5" : "#ff4a4a";
+ctx.beginPath(); ctx.roundRect(bx, by, Math.max(bh, bw * mos.blood / cap), bh, 8); ctx.fill();
+noGlow();
+const tx = bx + bw * L.target / cap;
+ctx.fillStyle = "#f4f1e8"; ctx.fillRect(tx - 1, by - 4, 2, bh + 8);
+text(`خون: ${fa(mos.blood)} از ${fa(L.target)} میلی‌لیتر`, bx + bw, by + 38, 13, full ? "#9fe1cb" : "#ff9a9a", "right");
+if (full && state === "play") {
+text("برو سمت پنجره!", bx, by + 38, 13, "#9fe1cb", "left", true);
+}
+
+// زمان
+text(formatTime(timeLeft), 500, 588, 24, timeLeft < 10 ? "#ff6a6a" : "#e9e2d4", "center", true,
+timeLeft < 10 ? "#ff3b3b" : null);
+text("زمان کلاس", 500, 612, 12, "#9aa6b4");
+
+// مرحله و امتیاز (سمت راست)
+text(`مرحله ${fa(levelIndex + 1)}: ${L.name}`, 740, 580, 14, "#d9a441", "right", true);
+text(`امتیاز: ${fa(score)} · رکورد: ${fa(Math.max(record, score))}`, 740, 606, 13, "#d3d1c7", "right");
+if (muted) text("صدا خاموش (M)", 740, 628, 11, "#9aa6b4", "right");
+}
+
+// ===================== صفحه‌های پیام =====================
+function overlay(alpha = 0.6) {
+ctx.fillStyle = `rgba(8,9,14,${alpha})`;
+ctx.fillRect(0, 0, W, PLAY_BOTTOM);
+}
+
+function panel(title, color, lines, hint) {
+overlay(0.55);
+const pw = 480, ph = 90 + lines.length * 32 + (hint ? 40 : 0);
+const px = (W - pw) / 2, py = (PLAY_BOTTOM - ph) / 2;
+ctx.fillStyle = "rgba(20,24,34,0.92)";
+ctx.beginPath(); ctx.roundRect(px, py, pw, ph, 16); ctx.fill();
+glow(color, 20);
+ctx.strokeStyle = color; ctx.lineWidth = 2;
+ctx.beginPath(); ctx.roundRect(px, py, pw, ph, 16); ctx.stroke();
+noGlow();
+text(title, W / 2, py + 52, 30, color, "center", true, color);
+lines.forEach((l, i) => text(l, W / 2, py + 96 + i * 32, 17, "#e9e2d4"));
+if (hint && Math.floor(time * 2) % 2 === 0) text(hint, W / 2, py + ph - 24, 15, "#9aa6b4");
+}
+
+function drawTitle() {
+overlay(0.5);
+text("پشه سر کلاس", W / 2, 190, 60, "#ff5a5a", "center", true, "#ff3b3b");
+text("خون بخور، جاخالی بده، از پنجره فرار کن!", W / 2, 236, 20, "#f4f1e8");
+const lines = [
+"حرکت: کلیدهای جهت یا W A S D",
+"خون خوردن: Space رو روی سر یه دانشجوی خواب نگه دار",
+"وقتی نوار خون به هدف رسید، از پنجره سمت راست فرار کن",
+"توقف: P صدا: M شروع دوباره مرحله: R",
+];
+lines.forEach((l, i) => text(l, W / 2, 300 + i * 32, 16, "#d3d1c7"));
+if (record > 0) text(`رکورد: ${fa(record)}`, W / 2, 448, 17, "#d9a441", "center", true);
+if (Math.floor(time * 2) % 2 === 0) text("برای شروع Enter رو بزن", W / 2, 495, 20, "#9fe1cb", "center", true, "#5dcaa5");
+}
+
+function drawOverlays() {
+if (state === "title") drawTitle();
+if (state === "intro") {
+const a = Math.min(1, stateT * 3, (2.6 - stateT) * 3);
+ctx.globalAlpha = Math.max(0, a);
+overlay(0.55);
+text(`مرحله ${fa(levelIndex + 1)} از ${fa(LEVELS.length)}`, W / 2, 210, 18, "#9aa6b4");
+text(L.name, W / 2, 260, 40, "#fac775", "center", true, "#ef9f27");
+text(L.sub, W / 2, 304, 18, "#e9e2d4");
+text(`هدف: ${fa(L.target)} میلی‌لیتر خون در ${formatTime(L.time)}`, W / 2, 350, 17, "#ff9a9a");
+ctx.globalAlpha = 1;
+}
+if (state === "paused") panel("توقف", "#85b7eb", ["نفس بگیر..."], "برای ادامه P رو بزن");
+if (state === "dead") {
+const msg = { slap: "له شدی!", poison: "اسپری گرفتت!", time: "کلاس تموم شد!" }[mos.cause];
+const sub = mos.cause === "time" ? "مرحله از اول شروع می‌شه" : `جان باقی‌مونده: ${fa(lives)}`;
+const s = 1 + Math.max(0, 0.3 - stateT) * 2;
+ctx.save(); ctx.translate(W / 2, 250); ctx.scale(s, s);
+text(msg, 0, 0, 46, "#ff6a6a", "center", true, "#ff3b3b");
+ctx.restore();
+text(lives > 0 ? sub : "", W / 2, 296, 18, "#e9e2d4");
+}
+if (state === "levelDone") {
+panel("سیر شدی و فرار کردی!", "#5dcaa5", [
+`خون خورده‌شده: ${fa(mos.blood)} میلی‌لیتر`,
+`زمان باقی‌مونده: ${formatTime(timeLeft)}`,
+`پاداش مرحله: +${fa(levelBonus)}`,
+], levelIndex < LEVELS.length - 1 ? "برای مرحله بعد Enter رو بزن" : "برای دیدن نتیجه Enter رو بزن");
+}
+if (state === "gameOver") {
+panel("بازی تموم شد", "#ff5a5a", [
+`امتیاز: ${fa(score)}`,
+newRecord ? "رکورد جدید زدی!" : `رکورد: ${fa(record)}`,
+], "برای شروع دوباره Enter رو بزن");
+}
+if (state === "win") {
+panel("پشه‌ترین پشه دانشگاه!", "#fac775", [
+"همه کلاس‌ها رو با موفقیت گذروندی",
+`امتیاز نهایی: ${fa(score)}`,
+newRecord ? "رکورد جدید زدی!" : `رکورد: ${fa(record)}`,
+], "برای بازی دوباره Enter رو بزن");
+}
+}
+
+// ===================== رسم کل صحنه =====================
+function draw() {
+ctx.save();
+if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+drawRoom();
+drawProf();
+for (const s of students) drawStudent(s);
+drawDrinkHint();
+drawChalks();
+drawClouds();
+drawMosquito();
+for (const q of slaps) drawSlap(q);
+if (janitor) drawJanitor();
+drawEffects();
+ctx.restore();
+drawHUD();
+drawOverlays();
+}
+
+// ===================== کیبورد =====================
+addEventListener("keydown", e => {
+const k = e.key.toLowerCase();
+keys[k] = true;
+if ([" ", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(k)) e.preventDefault();
+if (e.repeat) return;
+
+if (k === "enter") {
+initAudio();
+if (audio && audio.state === "suspended") audio.resume();
+if (state === "title") startGame();
+else if (state === "intro") state = "play";
+else if (state === "levelDone") {
+if (levelIndex < LEVELS.length - 1) startLevel(levelIndex + 1);
+else { state = "win"; stateT = 0; saveRecord(); }
+} else if (state === "gameOver" || state === "win") showTitle();
+}
+if (k === "p") {
+if (state === "play") state = "paused";
+else if (state === "paused") state = "play";
+}
+if (k === "m") muted = !muted;
+if (k === "r" && (state === "play" || state === "paused")) {
+score = levelStartScore;
+startLevel(levelIndex);
+}
+});
+addEventListener("keyup", e => { keys[e.key.toLowerCase()] = false; });
+addEventListener("blur", () => { for (const k in keys) keys[k] = false; });
+
+// ===================== حلقه اصلی بازی =====================
+let lastFrame = performance.now();
+function loop(now) {
+const dt = Math.min((now - lastFrame) / 1000, 0.033);
+lastFrame = now;
+update(dt);
+draw();
+requestAnimationFrame(loop);
+}
+
+showTitle();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
+
